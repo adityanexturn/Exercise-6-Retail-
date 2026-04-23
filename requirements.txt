@@ -1,0 +1,27 @@
+# ============================================================
+# EX 6: Multi-Table E-Commerce Synthetic Data Generation
+# Requirements file
+# Python 3.10+ required
+# ============================================================
+
+# Core synthetic data generation (MANDATORY — local mode, no server/Docker needed)
+# NOTE: This will download PyTorch (~1-2 GB on first run)
+mostlyai[local]
+
+# Data manipulation
+pandas>=2.0.0
+numpy>=1.24.0
+openpyxl>=3.1.0          # Required for pd.read_excel() support
+
+# Statistical evaluation
+scipy>=1.10.0
+
+# Visualization
+matplotlib>=3.7.0
+seaborn>=0.12.0
+
+# Built-in (no install needed, listed for clarity)
+# pathlib  — stdlib
+# json     — stdlib
+# time     — stdlib
+# warnings — stdlib

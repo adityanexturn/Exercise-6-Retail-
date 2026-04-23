@@ -1,0 +1,484 @@
+# Exercise 6: Multi-Table E-Commerce Synthetic Data Generation
+# Prompt for Claude Code Agent — MOSTLY AI LOCAL MODE (no server required)
+
+You are an expert data scientist. Generate a complete, end-to-end Python script for Exercise 6: Multi-Table E-Commerce Synthetic Data Generation using the Olist Brazilian E-Commerce dataset and MOSTLY AI local mode ONLY.
+
+DO NOT use SDV, HMA, or any other synthetic data library. This script uses ONLY the mostlyai[local] package which runs entirely in Python — no server, no Docker, no API calls.
+
+If MOSTLY AI local mode fails for any reason, raise a clear RuntimeError and exit — no silent fallbacks.
+
+---
+
+## PROJECT CONTEXT
+
+Working directory: C:\Gen-Ai\EX_6(Data-Generation)\
+Data folder: C:\Gen-Ai\EX_6(Data-Generation)\data\
+Output folder: C:\Gen-Ai\EX_6(Data-Generation)\output\
+Plots folder: C:\Gen-Ai\EX_6(Data-Generation)\plots\
+
+Input files (Microsoft Excel / CSV format):
+- olist_customers_dataset
+- olist_orders_dataset
+- olist_order_items_dataset
+- olist_order_payments_dataset
+- olist_order_reviews_dataset
+- olist_geolocation_dataset
+- olist_products_dataset
+- olist_sellers_dataset
+- product_category_name_translation
+
+Auto-detect file extension by trying pd.read_csv() first (encoding='utf-8', then 'latin-1'), then pd.read_excel() on failure.
+Use pathlib.Path for all file paths (Windows compatible).
+
+---
+
+## INSTALL REQUIREMENT (print this at the top of the script as a comment)
+
+# Required install:
+#   pip install -U "mostlyai[local]"
+# Requires Python 3.10+
+# NOTE: This will install PyTorch — allow ~1-2 GB download on first run.
+
+---
+
+## OBJECTIVE
+
+Generate 50,000 synthetic orders preserving full referential integrity across:
+  1. olist_customers_dataset  → parent table
+  2. olist_orders_dataset     → child of customers
+  3. olist_order_items_dataset → child of orders
+
+Evaluate synthetic data on:
+  - Referential integrity (100% FK resolution)
+  - Cardinality distribution (orders-per-customer KS < 0.10)
+  - Column-level fidelity (KS / chi2 pass rate > 75%)
+  - Business constraints (delivery_date >= order_date, order_total = sum of items)
+
+---
+
+## STEP 1 — DATA LOADING & INSPECTION
+
+Function: load_data() -> dict
+
+- Try each file as .csv first (encoding='utf-8', then 'latin-1' on failure)
+- If .csv fails entirely, try .xlsx
+- Load only the 3 primary tables: customers, orders, order_items
+- Print for each table: shape, dtypes, null counts per column, first 3 rows
+- Return: {"customers": df_customers, "orders": df_orders, "order_items": df_order_items}
+
+---
+
+## STEP 2 — DATA PREPROCESSING & CLEANING
+
+Function: preprocess_data(tables: dict) -> dict
+
+### Customers table:
+- Keep columns: customer_id, customer_unique_id, customer_zip_code_prefix, customer_city, customer_state
+- Drop duplicates on customer_id
+- Drop rows where customer_id is null
+
+### Orders table:
+- Keep columns: order_id, customer_id, order_status, order_purchase_timestamp,
+  order_delivered_customer_date, order_estimated_delivery_date
+- Drop rows where order_id or customer_id is null
+- Parse all timestamp columns to datetime using pd.to_datetime(errors='coerce')
+- Keep only orders where customer_id exists in customers table (FK enforcement)
+- Add derived column: delivery_delay_days = (order_delivered_customer_date - order_purchase_timestamp).dt.days
+- Leave NaT delivery dates as NaT (undelivered orders — do NOT drop)
+
+### Order Items table:
+- Keep columns: order_id, order_item_id, product_id, seller_id, price, freight_value
+- Drop rows where order_id or order_item_id is null
+- Keep only order_items where order_id exists in orders table
+- Add derived column: item_total = price + freight_value
+- Add order_total per order_id as sum(item_total) grouped by order_id (merge back as a column)
+
+Print summary statistics (describe()) after each table is cleaned.
+Return cleaned tables dict.
+
+---
+
+## STEP 3 — SCHEMA DEFINITION
+
+Function: define_schema(tables: dict) -> dict
+
+Print and return a Python dict describing the multi-table schema:
+
+schema = {
+    "tables": {
+        "customers": {
+            "primary_key": "customer_id",
+            "columns": {
+                "customer_id": "id",
+                "customer_unique_id": "id",
+                "customer_zip_code_prefix": "numerical",
+                "customer_city": "categorical",
+                "customer_state": "categorical"
+            }
+        },
+        "orders": {
+            "primary_key": "order_id",
+            "foreign_keys": [
+                {"column": "customer_id", "references": "customers.customer_id"}
+            ],
+            "columns": {
+                "order_id": "id",
+                "customer_id": "id",
+                "order_status": "categorical",
+                "order_purchase_timestamp": "datetime",
+                "order_delivered_customer_date": "datetime",
+                "order_estimated_delivery_date": "datetime",
+                "delivery_delay_days": "numerical"
+            }
+        },
+        "order_items": {
+            "primary_key": ["order_id", "order_item_id"],
+            "foreign_keys": [
+                {"column": "order_id", "references": "orders.order_id"}
+            ],
+            "columns": {
+                "order_id": "id",
+                "order_item_id": "numerical",
+                "product_id": "id",
+                "seller_id": "id",
+                "price": "numerical",
+                "freight_value": "numerical",
+                "item_total": "numerical",
+                "order_total": "numerical"
+            }
+        }
+    }
+}
+
+Print schema as formatted JSON. Return it.
+
+---
+
+## STEP 4 — SYNTHETIC DATA GENERATION VIA MOSTLY AI LOCAL MODE
+
+Function: generate_synthetic_data(tables: dict, target_orders: int = 50000) -> dict
+
+### Import and initialization:
+
+    from mostlyai import MostlyAI
+
+    # Local mode — no base_url, no api_key, runs entirely in Python
+    mostly = MostlyAI(local=True)
+
+### Full workflow using mostlyai[local]:
+
+Step 4a — Prepare DataFrames:
+  - Use the cleaned customers, orders, order_items DataFrames directly
+  - Convert datetime columns to string (ISO 8601) before passing to MOSTLY AI:
+      df["col"] = df["col"].dt.strftime('%Y-%m-%dT%H:%M:%S').fillna('')
+  - Do NOT export to CSV — pass DataFrames directly to the SDK
+
+Step 4b — Configure and train the generator:
+
+    config = mostly.train(
+        config={
+            "name": "olist_ecommerce_generator",
+            "tables": [
+                {
+                    "name": "customers",
+                    "data": tables["customers"],
+                    "primary_key": "customer_id",
+                },
+                {
+                    "name": "orders",
+                    "data": tables["orders"],
+                    "primary_key": "order_id",
+                    "foreign_keys": [
+                        {
+                            "column": "customer_id",
+                            "references_table": "customers",
+                            "references_primary_key": "customer_id"
+                        }
+                    ],
+                },
+                {
+                    "name": "order_items",
+                    "data": tables["order_items"],
+                    "foreign_keys": [
+                        {
+                            "column": "order_id",
+                            "references_table": "orders",
+                            "references_primary_key": "order_id"
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    print(f"[INFO] Generator training complete.")
+
+Step 4c — Generate synthetic data:
+
+    synthetic_data = mostly.generate(
+        generator=config,
+        size={"orders": target_orders}
+    )
+
+    # Extract synthetic tables as DataFrames
+    df_synth_customers   = synthetic_data["customers"]
+    df_synth_orders      = synthetic_data["orders"]
+    df_synth_order_items = synthetic_data["order_items"]
+
+Step 4d — Validate outputs:
+  - If any synthetic table has 0 rows, raise ValueError with clear message
+  - Print row counts for each synthetic table
+
+Step 4e — Return:
+    return {
+        "customers": df_synth_customers,
+        "orders": df_synth_orders,
+        "order_items": df_synth_order_items
+    }
+
+### Error handling:
+  - Wrap entire function in try/except
+  - If ImportError: print install instructions and raise RuntimeError
+      "mostlyai[local] is not installed. Run: pip install -U \"mostlyai[local]\""
+  - If any other exception: print full traceback and raise RuntimeError
+  - DO NOT fall back to any other library
+
+---
+
+## STEP 5 — POST-PROCESSING & CONSTRAINT ENFORCEMENT
+
+Function: enforce_constraints(synthetic_tables: dict) -> dict
+
+### Referential Integrity:
+- Ensure every synthetic order's customer_id exists in synthetic customers
+- Ensure every synthetic order_item's order_id exists in synthetic orders
+- Drop rows that violate FK constraints
+- Print count of dropped rows per table
+
+### Date Constraints:
+- Convert datetime string columns back to datetime using pd.to_datetime(errors='coerce')
+- For orders with non-null delivery dates: if order_delivered_customer_date < order_purchase_timestamp,
+  add 7 days to order_delivered_customer_date
+- Leave NaT delivery dates as NaT
+
+### Price Constraints:
+- Clip price and freight_value to be >= 0
+- Recalculate: item_total = price + freight_value
+- Recalculate: order_total per order_id = sum(item_total), merge back
+
+Print final counts:
+  Total synthetic customers: X
+  Total synthetic orders:    X
+  Total synthetic items:     X
+
+Return corrected synthetic_tables dict.
+
+---
+
+## STEP 6 — EVALUATION
+
+Function: evaluate(real_tables: dict, synthetic_tables: dict) -> dict
+
+### 6A — Referential Integrity Check:
+  - % of synthetic orders where customer_id is in synthetic customers → target 100%
+  - % of synthetic items where order_id is in synthetic orders → target 100%
+  - Print PASS / FAIL per check
+
+### 6B — Cardinality Distribution (Orders per Customer):
+  from scipy.stats import ks_2samp
+
+  real_opc  = real_tables["orders"].groupby("customer_id")["order_id"].count()
+  synth_opc = synthetic_tables["orders"].groupby("customer_id")["order_id"].count()
+  ks_stat, p_value = ks_2samp(real_opc.values, synth_opc.values)
+  # PASS if ks_stat < 0.10
+
+  Print: KS statistic, p-value, PASS/FAIL
+
+### 6C — Column-Level KS Tests (Numerical):
+  Run ks_2samp on:
+    - customers: customer_zip_code_prefix
+    - orders: delivery_delay_days
+    - order_items: price, freight_value, item_total
+  Print per column: column name | KS stat | p-value | PASS(p>0.05) or FAIL
+
+### 6C — Column-Level Chi-Square Tests (Categorical):
+  Run chi2_contingency on:
+    - customers: customer_state
+    - customers: customer_city (top 20 cities only)
+    - orders: order_status
+  Print per column: column name | chi2 stat | p-value | PASS(p>0.05) or FAIL
+  Track overall pass rate → target > 75%
+
+### 6D — Descriptive Stats Comparison:
+  For each numerical column, print a side-by-side table:
+  | Column | Real Mean | Synth Mean | Real Std | Synth Std | Real Median | Synth Median |
+
+### 6E — Business Constraint Validation:
+  - % of orders where delivery_date >= order_date (non-null only) → target 100%
+  - % of orders where order_total matches sum of items within 1% tolerance → target 100%
+  - Flag items with price > 3x the 99th percentile as outliers and print count
+
+### 6F — Save Evaluation Report:
+  Save full printed report to: C:\Gen-Ai\EX_6(Data-Generation)\evaluation_report.txt
+  Save summary dict to: C:\Gen-Ai\EX_6(Data-Generation)\evaluation_summary.json
+
+  evaluation_summary.json structure:
+  {
+    "referential_integrity": {"orders": 100.0, "items": 100.0, "pass": true},
+    "cardinality_ks": {"ks_stat": 0.07, "p_value": 0.12, "pass": true},
+    "column_ks_pass_rate": 82.0,
+    "delivery_constraint_pass": true,
+    "order_total_constraint_pass": true,
+    "overall_pass": true
+  }
+
+Return the summary dict.
+
+---
+
+## STEP 7 — VISUALIZATION
+
+Function: visualize(real_tables: dict, synthetic_tables: dict)
+
+Save all plots to: C:\Gen-Ai\EX_6(Data-Generation)\plots\
+
+Create all 8 plots using matplotlib + seaborn:
+
+1. orders_per_customer_distribution.png
+   KDE + histogram overlay: real vs synthetic orders-per-customer (log x-axis)
+
+2. price_distribution.png
+   KDE overlay: real vs synthetic item prices (log x-axis, clipped to 99th percentile)
+
+3. freight_distribution.png
+   KDE overlay: real vs synthetic freight values
+
+4. order_status_distribution.png
+   Side-by-side bar chart: real vs synthetic order_status proportions (%)
+
+5. customer_state_distribution.png
+   Grouped bar chart: top 15 states, real vs synthetic customer counts
+
+6. delivery_delay_distribution.png
+   KDE overlay: real vs synthetic delivery_delay_days (drop NaN before plotting)
+
+7. ks_results_heatmap.png
+   Heatmap of KS statistics per column
+   Color: green (#4CAF50) for PASS (p > 0.05), red (#F44336) for FAIL
+   Annotate each cell with ks_stat value
+
+8. order_total_distribution.png
+   KDE overlay: real vs synthetic order totals (log x-axis)
+
+All plots:
+  - seaborn style: "whitegrid"
+  - Title, x-label, y-label, legend on every plot
+  - DPI=150, bbox_inches='tight', figsize=(10, 6)
+  - Colors: real="#2196F3" (blue), synthetic="#FF5722" (orange)
+
+Print file path after saving each plot.
+
+---
+
+## STEP 8 — SAVE OUTPUTS
+
+Function: save_outputs(synthetic_tables: dict)
+
+Save to C:\Gen-Ai\EX_6(Data-Generation)\output\ with index=False:
+  - synthetic_customers.csv
+  - synthetic_orders.csv
+  - synthetic_order_items.csv
+
+After each file: print row count and file size in MB.
+
+---
+
+## STEP 9 — MAIN ORCHESTRATOR
+
+def main():
+    print("=" * 60)
+    print("EX 6: Multi-Table Synthetic Data Generation — Olist")
+    print("USING: MOSTLY AI Local Mode (mostlyai[local])")
+    print("=" * 60)
+
+    tables = load_data()
+    tables = preprocess_data(tables)
+    schema = define_schema(tables)
+
+    synthetic_tables = generate_synthetic_data(tables, target_orders=50000)
+    synthetic_tables = enforce_constraints(synthetic_tables)
+
+    summary = evaluate(tables, synthetic_tables)
+    visualize(tables, synthetic_tables)
+    save_outputs(synthetic_tables)
+
+    # Final Scorecard
+    print("\n" + "=" * 60)
+    print("FINAL EVALUATION SCORECARD")
+    print("=" * 60)
+    ri = summary["referential_integrity"]
+    ck = summary["cardinality_ks"]
+    print(f"Referential Integrity (orders):   {'PASS' if ri['orders']==100 else 'FAIL'} ({ri['orders']:.1f}%)")
+    print(f"Referential Integrity (items):    {'PASS' if ri['items']==100 else 'FAIL'} ({ri['items']:.1f}%)")
+    print(f"Orders-per-Customer KS:           {'PASS' if ck['pass'] else 'FAIL'} ({ck['ks_stat']:.4f})")
+    print(f"Column KS/Chi2 Pass Rate:         {'PASS' if summary['column_ks_pass_rate']>=75 else 'FAIL'} ({summary['column_ks_pass_rate']:.1f}%)")
+    print(f"Delivery Date Constraint:         {'PASS' if summary['delivery_constraint_pass'] else 'FAIL'}")
+    print(f"Order Total Constraint:           {'PASS' if summary['order_total_constraint_pass'] else 'FAIL'}")
+    print("=" * 60)
+    print(f"OVERALL: {'PASS' if summary['overall_pass'] else 'FAIL'}")
+    print("=" * 60)
+    print("\nAll done. Check /output and /plots folders.")
+
+if __name__ == "__main__":
+    main()
+
+---
+
+## LIBRARIES TO USE
+
+# Required install: pip install -U "mostlyai[local]"
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.stats import ks_2samp, chi2_contingency
+import json
+import time
+from pathlib import Path
+import warnings
+warnings.filterwarnings('ignore')
+
+try:
+    from mostlyai import MostlyAI
+    print("[INFO] mostlyai[local] found.")
+except ImportError:
+    raise RuntimeError(
+        "mostlyai[local] is not installed.\n"
+        "Run: pip install -U \"mostlyai[local]\"\n"
+        "Requires Python 3.10+"
+    )
+
+BASE_DIR   = Path(r"C:\Gen-Ai\EX_6(Data-Generation)")
+DATA_DIR   = BASE_DIR / "data"
+OUTPUT_DIR = BASE_DIR / "output"
+PLOTS_DIR  = BASE_DIR / "plots"
+OUTPUT_DIR.mkdir(exist_ok=True)
+PLOTS_DIR.mkdir(exist_ok=True)
+
+---
+
+## ADDITIONAL REQUIREMENTS
+
+1. All file paths via pathlib.Path only
+2. Every function has a docstring (inputs, outputs, purpose)
+3. try/except around every major block with informative messages
+4. Progress print statements with timestamps: print(f"[{time.strftime('%H:%M:%S')}] ...")
+5. Single file: main.py
+6. DataFrames passed directly to MostlyAI — no CSV intermediate for generation
+7. Datetime columns converted to ISO string before passing to MostlyAI, converted back after
+8. All output CSVs saved with index=False
+9. If any synthetic table returns 0 rows, raise ValueError immediately
+10. If mostlyai[local] is not installed, raise RuntimeError with install instructions — do NOT proceed
+
+---
+
+Generate the complete main.py. Do NOT truncate any function. Do NOT use placeholder comments like "# add code here". Every function must be fully implemented.
